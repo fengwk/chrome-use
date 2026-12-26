@@ -1,8 +1,20 @@
 # Changelog
 
-## 1.7.6
+## 1.7.6-fengwk.1
 
 <!-- release:start -->
+### Features
+
+- **Configurable download timeouts and file moves.** `download` and `download-url` accept `--timeout <ms>` (default `30000`). `wait --download <path>` moves the completed browser download to `<path>` and returns its verified size, and the daemon client ceiling scales with explicit command timeouts so long downloads and scripts do not trip early.
+- **Native CDP WebSocket and SSE capture.** Added `network ws <start|read|stop>` and `network sse <start|read|stop>` commands using CDP network events and `Network.streamResourceContent` with bounded buffers, cursor pagination, and extension relay forwarding for `Network.dataReceived` chunks.
+
+### Contributors
+
+- @fengwk
+<!-- release:end -->
+
+## 1.7.6
+
 ### Bug Fixes
 
 - **Same-site links no longer bring Chrome to the front.** Clicking a plain `target=_blank` link to the same site used to go through Chrome's own click, which raises the window. It now opens in a background tab with the cookies and referrer of a normal click. `AGENT_BROWSER_BACKGROUND_LINKS=cross-site` restores the previous default, and `--window dedicated` still leaves links to Chrome (#908, #1001).
@@ -11,7 +23,6 @@
 ### Contributors
 
 - @leeguooooo
-<!-- release:end -->
 
 ## 1.7.5
 
