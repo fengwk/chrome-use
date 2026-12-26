@@ -2563,6 +2563,88 @@ fn print_response_body(resp: &Response, action: Option<&str>, opts: &OutputOptio
             return;
         }
 
+        // WebSocket / SSE stream capture output (never bare "Done")
+        if matches!(
+            action.unwrap_or(""),
+            "ws_start" | "ws_read" | "ws_stop" | "sse_start" | "sse_read" | "sse_stop"
+        ) {
+            let act = action.unwrap_or("");
+            if act == "ws_start" || act == "sse_start" {
+                let kind = if act == "ws_start" {
+                    "WebSocket"
+                } else {
+                    "SSE"
+                };
+                if let Some(url) = data.get("url").and_then(|v| v.as_str()) {
+                    println!(
+                        "{} {} capture started (url filter: {})",
+                        color::success_indicator(),
+                        kind,
+                        url
+                    );
+                } else {
+                    println!("{} {} capture started", color::success_indicator(), kind);
+                }
+                return;
+            }
+            let events = data
+                .get("events")
+                .and_then(|v| v.as_array())
+                .map(|a| a.as_slice())
+                .unwrap_or(&[]);
+            let next_cursor = data.get("nextCursor").and_then(|v| v.as_u64()).unwrap_or(1);
+            let dropped = data.get("dropped").and_then(|v| v.as_u64()).unwrap_or(0);
+            let label = if act.starts_with("ws_") { "WS" } else { "SSE" };
+            if act.ends_with("_stop") {
+                println!(
+                    "{} {} capture stopped ({} events, nextCursor={})",
+                    color::success_indicator(),
+                    label,
+                    events.len(),
+                    next_cursor
+                );
+            } else {
+                println!(
+                    "{} {} events: {} (nextCursor={})",
+                    color::success_indicator(),
+                    label,
+                    events.len(),
+                    next_cursor
+                );
+            }
+            if dropped > 0 {
+                eprintln!(
+                    "{} {} capture buffer evicted {} older events",
+                    color::warning_indicator(),
+                    label,
+                    dropped
+                );
+            }
+            for ev in events.iter().take(40) {
+                let seq = ev.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
+                let kind = ev.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                let url = ev.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                let preview = ev
+                    .get("payload")
+                    .or_else(|| ev.get("error"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let short: String = preview.chars().take(120).collect();
+                if short.is_empty() {
+                    println!("  [{}] {} {}", seq, kind, url);
+                } else {
+                    println!(
+                        "  [{}] {} {} — {}",
+                        seq,
+                        kind,
+                        url,
+                        short.replace('\n', "\\n")
+                    );
+                }
+            }
+            return;
+        }
+
         // State list
         if let Some(files) = data.get("files").and_then(|v| v.as_array()) {
             if let Some(dir) = data.get("directory").and_then(|v| v.as_str()) {
@@ -3928,7 +4010,7 @@ Examples:
             r##"
 chrome-use download - Download a file by clicking an element
 
-Usage: chrome-use download <selector> <path>
+Usage: chrome-use download <selector> <path> [--timeout <ms>]
 
 Clicks an element that triggers a download and saves the file to the specified path.
 For HTTP(S) anchors in an ab-connect session, chrome-use resolves the href and
@@ -3939,13 +4021,16 @@ Arguments:
   selector             Element to click (CSS selector or @ref)
   path                 Path where the downloaded file will be saved
 
+Options:
+  --timeout <ms>       Maximum wait time in milliseconds (default: 30000)
+
 Global Options:
   --json               Output as JSON
   --session <name>     Use specific session
 
 Examples:
   chrome-use download "#download-btn" ./file.pdf
-  chrome-use download @e5 ./report.xlsx
+  chrome-use download @e5 ./report.xlsx --timeout 300000
   chrome-use download "a[href$='.zip']" ./archive.zip
 "##
         }
@@ -3953,7 +4038,7 @@ Examples:
             r##"
 chrome-use download-url - Start a Chrome download from a URL
 
-Usage: chrome-use download-url <url> [path]
+Usage: chrome-use download-url <url> [path] [--timeout <ms>]
 
 Starts an HTTP(S) download through ab-connect. When path is provided, the
 completed file is moved there. Without path, Chrome keeps it in the profile's
@@ -3968,13 +4053,16 @@ Max 32 MB, since the bytes travel back through a CDP message.
 
 Alias: download-start
 
+Options:
+  --timeout <ms>       Maximum wait time in milliseconds (default: 30000)
+
 Global Options:
   --json               Output as JSON
   --session <name>     Use specific session
 
 Examples:
   chrome-use download-url "https://example.com/report.pdf"
-  chrome-use download-url "https://example.com/video.mp4" ./video.mp4
+  chrome-use download-url "https://example.com/video.mp4" ./video.mp4 --timeout 300000
   chrome-use download-url "blob:https://example.com/9f2c-…" ./generated.png
 "##
         }
@@ -5177,6 +5265,16 @@ Subcommands:
                              cross-origin frames; responseBodyError explains
                              an unavailable body.
   har <start|stop> [path]    Record and export a HAR file
+  ws <start|read|stop>       Capture WebSocket frames via CDP Network events
+    start [--url <pattern>]    Arm WebSocket frame capture (optional URL filter)
+    read [--cursor <n>] [--limit <n>] [--url <pattern>]
+                               Read captured frames since cursor
+    stop [--cursor <n>]        Stop capture and return remaining frames
+  sse <start|read|stop>      Capture HTTP SSE (text/event-stream) chunks via CDP
+    start [--url <pattern>]    Arm SSE stream capture via Network.streamResourceContent
+    read [--cursor <n>] [--limit <n>] [--url <pattern>]
+                               Read captured SSE chunks since cursor
+    stop [--cursor <n>]        Stop capture and return remaining chunks
 
 Global Options:
   --json               Output as JSON
@@ -5198,6 +5296,12 @@ Examples:
   chrome-use network request 1234.5
   chrome-use network har start
   chrome-use network har stop ./capture.har
+  chrome-use network ws start --url "wss://example.com/ws"
+  chrome-use network ws read --cursor 1 --json
+  chrome-use network ws stop --json
+  chrome-use network sse start --url "/api/stream"
+  chrome-use network sse read --cursor 1 --json
+  chrome-use network sse stop --json
 "##
         }
 

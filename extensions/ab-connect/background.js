@@ -3051,7 +3051,7 @@ chrome.debugger.onEvent.addListener(
       if (method === 'Target.detachedFromTarget' && params?.sessionId) {
         childSessionToTab.delete(String(params.sessionId));
       }
-      if (!shouldForwardEvent(method)) return;
+      if (!shouldForwardEvent(method, params)) return;
       postToHost({
         method: 'forwardCDPEvent',
         params: { sessionId: source.sessionId || entry.sessionId, method, params },

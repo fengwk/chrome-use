@@ -1058,6 +1058,8 @@ pub struct DaemonState {
     pub site_session_allow_kinds: Vec<(String, String)>,
     pub har_recording: bool,
     pub har_entries: Vec<HarEntry>,
+    pub ws_capture: super::stream_capture::WsCaptureController,
+    pub sse_capture: super::stream_capture::SseCaptureController,
     /// `teach start` .. `teach stop`: the user's actions being recorded.
     pub teach: Option<super::teach::Recording>,
     pub confirm_actions: Option<ConfirmActions>,
@@ -1238,6 +1240,8 @@ impl DaemonState {
             site_session_allow_kinds: Vec::new(),
             har_recording: false,
             har_entries: Vec::new(),
+            ws_capture: Default::default(),
+            sse_capture: Default::default(),
             teach: None,
             confirm_actions: ConfirmActions::from_env(),
             inspect_server: None,
@@ -2439,6 +2443,8 @@ impl Drop for DaemonState {
         if let Some(task) = self.dialog_handler_task.take() {
             task.abort();
         }
+        self.ws_capture.abort_task();
+        self.sse_capture.abort_task();
     }
 }
 
@@ -3669,6 +3675,12 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             "teach_stop" => super::teach::handle_stop(cmd, state).await,
             "teach_status" => super::teach::handle_status(state),
             "har_stop" => handle_har_stop(cmd, state).await,
+            "ws_start" => handle_ws_start(cmd, state).await,
+            "ws_read" => handle_ws_read(cmd, state),
+            "ws_stop" => handle_ws_stop(cmd, state),
+            "sse_start" => handle_sse_start(cmd, state).await,
+            "sse_read" => handle_sse_read(cmd, state),
+            "sse_stop" => handle_sse_stop(cmd, state),
             "route" => handle_route(cmd, state).await,
             "unroute" => handle_unroute(cmd, state).await,
             "requests" => handle_requests(cmd, state).await,
@@ -18015,6 +18027,16 @@ async fn handle_set_media(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     Ok(json!({ "set": true }))
 }
 
+const DEFAULT_DOWNLOAD_TIMEOUT_MS: u64 = 30_000;
+
+fn download_timeout_ms(cmd: &Value) -> u64 {
+    cmd.get("timeout")
+        .or_else(|| cmd.get("timeout_ms"))
+        .and_then(|v| v.as_u64())
+        .filter(|&ms| ms > 0)
+        .unwrap_or(DEFAULT_DOWNLOAD_TIMEOUT_MS)
+}
+
 async fn handle_download(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let selector = cmd
         .get("selector")
@@ -18024,6 +18046,7 @@ async fn handle_download(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         .get("path")
         .and_then(|v| v.as_str())
         .ok_or("Missing 'path' parameter")?;
+    let timeout_ms = download_timeout_ms(cmd);
 
     let (download_dir, dest) = prepare_download_destination(path_str)?;
     let download_dir_str = download_dir
@@ -18048,7 +18071,7 @@ async fn handle_download(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     {
         if relay_supports_downloads(mgr).await {
             let filename = dest.file_name().and_then(|name| name.to_str());
-            let result = extension_download_url(mgr, &url, filename, 30_000).await?;
+            let result = extension_download_url(mgr, &url, filename, timeout_ms).await?;
             let source = result
                 .get("filename")
                 .and_then(Value::as_str)
@@ -18070,7 +18093,7 @@ async fn handle_download(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     mgr.set_download_behavior(download_dir_str).await?;
 
     // Subscribe to CDP events before clicking so we don't miss the download event
-    let mut rx = mgr.client.subscribe();
+    let rx = mgr.client.subscribe();
 
     // Click the element to trigger the download
     interaction::click(
@@ -18084,15 +18107,34 @@ async fn handle_download(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     )
     .await?;
 
-    // Wait for download to complete
-    const DOWNLOAD_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(30);
-    let deadline = tokio::time::Instant::now() + DOWNLOAD_TIMEOUT;
+    await_cdp_download(
+        rx,
+        &session_id,
+        timeout_ms,
+        Some(&download_dir),
+        Some(&dest),
+    )
+    .await
+}
+
+async fn await_cdp_download(
+    mut rx: tokio::sync::broadcast::Receiver<CdpEvent>,
+    session_id: &str,
+    timeout_ms: u64,
+    download_dir: Option<&std::path::Path>,
+    dest: Option<&std::path::Path>,
+) -> Result<Value, String> {
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
     let mut downloaded_guid: Option<String> = None;
+    let mut suggested_filename: Option<String> = None;
 
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return Err("Timeout waiting for download to complete".to_string());
+            return Err(format!(
+                "Timeout waiting for download to complete after {}ms",
+                timeout_ms
+            ));
         }
 
         match tokio::time::timeout(remaining, rx.recv()).await {
@@ -18101,12 +18143,12 @@ async fn handle_download(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
                 // or with a different sessionId than the page session, so we
                 // accept them regardless. Page-domain events are matched by
                 // session to avoid cross-tab confusion.
-                let is_page_session = event.session_id.as_deref() == Some(&session_id);
+                let is_page_session = event.session_id.as_deref() == Some(session_id);
                 let is_download_event = |method: &str, browser_method: &str, page_method: &str| {
                     method == browser_method || (method == page_method && is_page_session)
                 };
 
-                // Capture the GUID from downloadWillBegin
+                // Capture the GUID and suggested filename from downloadWillBegin
                 if is_download_event(
                     &event.method,
                     "Browser.downloadWillBegin",
@@ -18114,6 +18156,15 @@ async fn handle_download(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
                 ) {
                     if let Some(guid) = event.params.get("guid").and_then(|v| v.as_str()) {
                         downloaded_guid = Some(guid.to_string());
+                    }
+                    if let Some(name) = event
+                        .params
+                        .get("suggestedFilename")
+                        .and_then(|v| v.as_str())
+                    {
+                        if !name.is_empty() {
+                            suggested_filename = Some(name.to_string());
+                        }
                     }
                 }
                 // Check for download completion or cancellation
@@ -18123,7 +18174,16 @@ async fn handle_download(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
                     "Page.downloadProgress",
                 ) {
                     match event.params.get("state").and_then(|v| v.as_str()) {
-                        Some("completed") => break,
+                        Some("completed") => {
+                            if downloaded_guid.is_none() {
+                                if let Some(guid) =
+                                    event.params.get("guid").and_then(|v| v.as_str())
+                                {
+                                    downloaded_guid = Some(guid.to_string());
+                                }
+                            }
+                            break;
+                        }
                         Some("canceled") => {
                             return Err("Download was canceled".to_string());
                         }
@@ -18133,48 +18193,57 @@ async fn handle_download(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
             }
             Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
             Ok(Err(_)) => return Err("Event stream closed".to_string()),
-            Err(_) => return Err("Timeout waiting for download to complete".to_string()),
+            Err(_) => {
+                return Err(format!(
+                    "Timeout waiting for download to complete after {}ms",
+                    timeout_ms
+                ))
+            }
         }
     }
 
-    // With "allowAndName" behavior, Chrome saves the file using the GUID as filename.
-    // Rename it to the user-requested filename.
-    if let Some(guid) = downloaded_guid {
-        let guid_path = download_dir.join(&guid);
-        // Chrome may still be flushing the file to disk after signalling
-        // completion; wait briefly for it to appear.
-        for _ in 0..10 {
-            if guid_path.exists() {
-                break;
+    if let (Some(download_dir), Some(dest)) = (download_dir, dest) {
+        // With "allowAndName" behavior, Chrome saves the file using the GUID as filename.
+        // Rename it to the user-requested filename and verify it exists on disk.
+        if let Some(guid) = downloaded_guid {
+            let guid_path = download_dir.join(&guid);
+            // Chrome may still be flushing the file to disk after signalling
+            // completion; wait briefly for it to appear.
+            for _ in 0..10 {
+                if guid_path.exists() {
+                    break;
+                }
+                tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
             }
-            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-        }
-        if guid_path.exists() {
-            std::fs::rename(&guid_path, &dest)
-                .map_err(|e| format!("Failed to rename downloaded file: {}", e))?;
-        } else {
-            // The file might have been saved under its original name instead
-            // of the GUID (e.g. when Chrome falls back to "allow" behavior).
-            if !dest.exists() {
+            if guid_path.exists() {
+                move_downloaded_file(&guid_path, dest)?;
+            } else if !dest.exists() {
                 return Err(format!(
                     "Downloaded file not found at expected path (GUID: {})",
                     guid
                 ));
             }
-        }
-    } else {
-        // GUID capture failed -- the file may have been saved under its original name
-        // by Chrome. Only return success if dest already exists (avoid touching
-        // unrelated files in the directory).
-        if !dest.exists() {
+        } else if !dest.exists() {
             return Err(
                 "Download completed but could not determine the downloaded file name".to_string(),
             );
         }
+
+        let mut out = json!({ "path": dest.to_string_lossy().to_string() });
+        if let Some(name) = suggested_filename {
+            out["suggestedFilename"] = json!(name);
+        }
+        return Ok(out);
     }
 
-    let dest_str = dest.to_string_lossy().to_string();
-    Ok(json!({ "path": dest_str }))
+    let mut out = json!({ "completed": true });
+    if let Some(guid) = downloaded_guid {
+        out["guid"] = json!(guid);
+    }
+    if let Some(name) = suggested_filename {
+        out["suggestedFilename"] = json!(name);
+    }
+    Ok(out)
 }
 
 fn prepare_download_destination(path_str: &str) -> Result<(PathBuf, PathBuf), String> {
@@ -18614,7 +18683,12 @@ async fn handle_download_url(cmd: &Value, state: &DaemonState) -> Result<Value, 
         );
     }
 
-    let timeout_ms = state.timeout_ms(cmd);
+    let timeout_ms = cmd
+        .get("timeout")
+        .or_else(|| cmd.get("timeout_ms"))
+        .and_then(Value::as_u64)
+        .filter(|&ms| ms > 0)
+        .unwrap_or_else(|| state.timeout_ms(cmd).max(DEFAULT_DOWNLOAD_TIMEOUT_MS));
     if let Some(path_str) = cmd.get("path").and_then(Value::as_str) {
         let (_, dest) = prepare_download_destination(path_str)?;
         let filename = dest.file_name().and_then(|name| name.to_str());
@@ -23606,40 +23680,32 @@ async fn handle_responsebody(cmd: &Value, state: &DaemonState) -> Result<Value, 
 async fn handle_waitfordownload(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
-    let timeout_ms = state.timeout_ms(cmd);
+    let timeout_ms = cmd
+        .get("timeout")
+        .or_else(|| cmd.get("timeout_ms"))
+        .and_then(|v| v.as_u64())
+        .filter(|&ms| ms > 0)
+        .unwrap_or_else(|| state.timeout_ms(cmd));
 
-    let mut rx = mgr.client.subscribe();
-    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
+    let rx = mgr.client.subscribe();
 
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err("Timeout waiting for download".to_string());
-        }
-
-        match tokio::time::timeout(remaining, rx.recv()).await {
-            Ok(Ok(event)) => {
-                // Browser-domain events may arrive without a sessionId;
-                // Page-domain events are matched by session.
-                let is_page_session = event.session_id.as_deref() == Some(&session_id);
-                let is_progress = event.method == "Browser.downloadProgress"
-                    || (event.method == "Page.downloadProgress" && is_page_session);
-
-                if is_progress
-                    && event.params.get("state").and_then(|v| v.as_str()) == Some("completed")
-                {
-                    let path = cmd
-                        .get("path")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("download");
-                    return Ok(json!({ "path": path }));
-                }
-            }
-            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
-            Ok(Err(_)) => return Err("Event stream closed".to_string()),
-            Err(_) => return Err("Timeout waiting for download".to_string()),
-        }
+    if let Some(path_str) = cmd.get("path").and_then(|v| v.as_str()) {
+        let (download_dir, dest) = prepare_download_destination(path_str)?;
+        let download_dir_str = download_dir
+            .to_str()
+            .ok_or("Download directory path is not valid UTF-8")?;
+        mgr.set_download_behavior(download_dir_str).await?;
+        return await_cdp_download(
+            rx,
+            &session_id,
+            timeout_ms,
+            Some(&download_dir),
+            Some(&dest),
+        )
+        .await;
     }
+
+    await_cdp_download(rx, &session_id, timeout_ms, None, None).await
 }
 
 async fn handle_window_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -23873,6 +23939,84 @@ async fn handle_har_stop(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
     std::fs::write(&path, har_str).map_err(|e| format!("Failed to write HAR: {}", e))?;
 
     Ok(json!({ "path": path, "requestCount": request_count }))
+}
+
+/// Enable CDP `Network` on the active page and any attached cross-origin
+/// iframe sessions, returning the set of armed session IDs.
+async fn arm_network_sessions(
+    state: &DaemonState,
+) -> Result<
+    (
+        Arc<super::cdp::client::CdpClient>,
+        std::collections::HashSet<String>,
+    ),
+    String,
+> {
+    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+    let session_id = mgr.active_session_id()?.to_string();
+    mgr.client
+        .send_command_no_params("Network.enable", Some(&session_id))
+        .await?;
+
+    let mut sessions = std::collections::HashSet::new();
+    sessions.insert(session_id);
+    for iframe_sid in state.iframe_sessions.values() {
+        if mgr
+            .client
+            .send_command_no_params("Network.enable", Some(iframe_sid.as_str()))
+            .await
+            .is_ok()
+        {
+            sessions.insert(iframe_sid.clone());
+        }
+    }
+    Ok((Arc::clone(&mgr.client), sessions))
+}
+
+async fn handle_ws_start(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let (client, sessions) = arm_network_sessions(state).await?;
+    let url_pattern = cmd.get("url").and_then(Value::as_str);
+    state.ws_capture.start(client, sessions, url_pattern);
+    let mut out = json!({ "started": true, "transport": "ws" });
+    if let Some(p) = url_pattern {
+        out["url"] = json!(p);
+    }
+    Ok(out)
+}
+
+fn handle_ws_read(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+    let cursor = cmd.get("cursor").and_then(Value::as_u64);
+    let limit = cmd.get("limit").and_then(Value::as_u64).map(|n| n as usize);
+    let url_filter = cmd.get("url").and_then(Value::as_str);
+    Ok(state.ws_capture.read(cursor, limit, url_filter))
+}
+
+fn handle_ws_stop(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let cursor = cmd.get("cursor").and_then(Value::as_u64);
+    Ok(state.ws_capture.stop(cursor))
+}
+
+async fn handle_sse_start(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let (client, sessions) = arm_network_sessions(state).await?;
+    let url_pattern = cmd.get("url").and_then(Value::as_str);
+    state.sse_capture.start(client, sessions, url_pattern);
+    let mut out = json!({ "started": true, "transport": "sse" });
+    if let Some(p) = url_pattern {
+        out["url"] = json!(p);
+    }
+    Ok(out)
+}
+
+fn handle_sse_read(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+    let cursor = cmd.get("cursor").and_then(Value::as_u64);
+    let limit = cmd.get("limit").and_then(Value::as_u64).map(|n| n as usize);
+    let url_filter = cmd.get("url").and_then(Value::as_str);
+    Ok(state.sse_capture.read(cursor, limit, url_filter))
+}
+
+fn handle_sse_stop(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let cursor = cmd.get("cursor").and_then(Value::as_u64);
+    Ok(state.sse_capture.stop(cursor))
 }
 
 // ---------------------------------------------------------------------------
