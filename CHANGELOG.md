@@ -1,12 +1,27 @@
 # Changelog
 
-## 1.7.9
+## 1.7.9-fengwk.1
 
 <!-- release:start -->
+### Features
+
+- **Configurable download timeouts and GUID-scoped completion** ([leeguooooo/chrome-use#1015](https://github.com/leeguooooo/chrome-use/pull/1015)). `download` and `download-url` accept `--timeout <ms>` (default `30000`), `wait --download [path]` waits for and moves the completed browser download, `ABExt.downloadUrl` scales its CDP budget to match, and CDP download tracking correlates frames/GUIDs without treating stale destination files as new downloads.
+- **Stealth-safe CDP WebSocket and SSE capture** ([leeguooooo/chrome-use#1016](https://github.com/leeguooooo/chrome-use/pull/1016)). Added `network ws <start|read|stop>` and `network sse <start|read|stop>` using CDP network events and `Network.streamResourceContent`, with shared byte-budget bounds, cursor pagination, drain-on-stop, and extension fast-path forwarding for `Network.dataReceived`.
+
+### Bug Fixes
+
+- **Stale session file GC and bounded log rotation** ([leeguooooo/chrome-use#1022](https://github.com/leeguooooo/chrome-use/pull/1022), fixes #1018). Automatically prunes stale ended-session sidecars after a configurable TTL (`AGENT_BROWSER_SESSION_GC_TTL_SECS`, default 24 hours; also triggered on `chrome-use session prune`), and caps/rotates `nm-host.log` (5 MiB, preserving `0o600` & symlink protections), `connect-mode.log` (5 MiB, with `.1` fallback in `chrome-use report`), and `friction.jsonl` (atomic compaction at 2 MiB).
+
+### Contributors
+
+- @fengwk
+<!-- release:end -->
+
+## 1.7.9
+
 ### Bug Fixes
 
 - **Shell installer** stops before extraction if the checksum tool reports an error, even if it printed the expected digest. It also rejects malformed digests and multiple checksum records (#1012).
-<!-- release:end -->
 
 ## 1.7.8
 

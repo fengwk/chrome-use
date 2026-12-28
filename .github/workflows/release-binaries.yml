@@ -107,8 +107,8 @@ jobs:
           # 2026-11-02/03, ARM64 first and then x64. The Intel leg is slower
           # (14 minutes on a good day) but it gets a runner. CI still runs
           # the tests on both architectures.
-          - { name: macOS x64,        os: macos-15-intel, target: x86_64-apple-darwin,         asset: chrome-use-darwin-x64,       use_zigbuild: false, ext: '' }
-          - { name: macOS ARM64,      os: macos-15-intel, target: aarch64-apple-darwin,        asset: chrome-use-darwin-arm64,     use_zigbuild: false, ext: '' }
+          - { name: macOS x64,        os: macos-15, target: x86_64-apple-darwin,         asset: chrome-use-darwin-x64,       use_zigbuild: false, ext: '' }
+          - { name: macOS ARM64,      os: macos-15, target: aarch64-apple-darwin,        asset: chrome-use-darwin-arm64,     use_zigbuild: false, ext: '' }
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -449,6 +449,7 @@ jobs:
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
         with:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          prerelease: true
           files: |
             dist/*.tar.gz
             dist/*.tar.gz.sha256
