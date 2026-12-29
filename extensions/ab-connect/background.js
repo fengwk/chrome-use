@@ -159,8 +159,15 @@ if (chrome.runtime.getManifest().key) {
   };
 }
 const HOST_NAME = 'com.agent_browser.connect';
-let agentPanelEntry = { ready: false, error: 'Side panel entry is being configured.' };
-void configureAgentPanel(chrome).then(result => { agentPanelEntry = result; });
+// Fork switch: keep the extension bridge-only without removing upstream panel
+// files, so upstream merges stay low-conflict.
+const ENABLE_AGENT_PANEL = false;
+let agentPanelEntry = { ready: false, error: ENABLE_AGENT_PANEL ? 'Side panel entry is being configured.' : null };
+if (ENABLE_AGENT_PANEL) {
+  void configureAgentPanel(chrome).then(result => { agentPanelEntry = result; });
+} else {
+  void chrome.action?.setPopup?.({ popup: 'popup.html' })?.catch?.(() => {});
+}
 const nativeFocusContexts = new Map();
 const nativeFocusBridge = new NativeFocusBridge({
   send(message) {
@@ -183,14 +190,19 @@ const inspectController = new InspectController({
   resolveReady: () => hostConnection.snapshot().agentPanel?.inspectResolve === true,
   repliesReady: () => hostConnection.snapshot().agentPanel?.inspectReplies >= 1,
 });
-inspectController.install();
+if (ENABLE_AGENT_PANEL) {
+  inspectController.install();
+}
 // The side panel's Record button (teach by demonstration); see
 // teach-controller.js. Records only while the user has it on.
 const teachController = new TeachController({ chrome });
-teachController.install();
-if (chrome.runtime.getManifest().key) globalThis.__chromeUseInspect = inspectController;
+if (ENABLE_AGENT_PANEL) {
+  teachController.install();
+  if (chrome.runtime.getManifest().key) globalThis.__chromeUseInspect = inspectController;
+}
 const scheduleNotifications = new ScheduleNotifications({ storage: chrome.storage.local, notifications: chrome.notifications });
 function pollScheduleNotifications() {
+  if (!ENABLE_AGENT_PANEL) return;
   const state = hostConnection.snapshot();
   if (!state.connected || !state.agentPanel?.schedules || state.agentPanel.mode !== 'full') return;
   void scheduleNotifications.poll(() => agentPanelBridge.request('scheduleList')).catch(error => console.warn('Schedule notification check failed:', String(error.message || error)));
@@ -234,11 +246,13 @@ void chrome.tabs.query({ active: true }).then(list => { for (const tab of list) 
 chrome.tabs.onActivated.addListener(({ tabId, windowId }) => activeTabs.set(windowId, tabId));
 // The toolbar button opens the panel of the tab it was clicked on.
 chrome.action.onClicked.addListener(tab => {
+  if (!ENABLE_AGENT_PANEL) return;
   if (!Number.isInteger(tab?.id)) return;
   void openTabPanel(tab.id, { sidePanel: chrome.sidePanel }).catch(error => console.warn('Open the side panel:', String(error?.message || error)));
 });
 // Alt+Shift+K: the same panel from the keyboard; an open one takes focus.
 chrome.commands?.onCommand.addListener((command, tab) => {
+  if (!ENABLE_AGENT_PANEL) return;
   // One panel per tab once the entry is configured; otherwise the window's panel, as notifications do.
   runPanelCommand(command, tab, { panels: panelPresence, open: tabId => agentPanelEntry.ready ? openTabPanel(tabId, { sidePanel: chrome.sidePanel }) : chrome.sidePanel.open({ windowId: tab.windowId }) });
 });
@@ -256,9 +270,11 @@ const conversationWindows = createConversationWindows({
   beforeActivate: tabId => userTouched.agentActivating(tabId),
 });
 chrome.tabs.onUpdated.addListener((id, change, tab) => {
+  if (!ENABLE_AGENT_PANEL) return;
   if (change.url || change.status === 'complete') void conversationWindows.updated(tab).catch(() => {});
 });
 chrome.tabs.onReplaced.addListener((addedId, removedId) => {
+  if (!ENABLE_AGENT_PANEL) return;
   void chrome.tabs.get(addedId).then(tab => conversationWindows.replaced(removedId, tab)).catch(() => {});
 });
 const notificationPanels = {
@@ -282,6 +298,7 @@ async function turnNotifyEnabled() {
   try { return (await chrome.storage.sync.get({ ab_turn_notify: true })).ab_turn_notify !== false; } catch { return true; }
 }
 function pollTurnNotifications() {
+  if (!ENABLE_AGENT_PANEL) return;
   const state = hostConnection.snapshot();
   if (!port || !state.connected || !state.agentPanel) return;
   void turnNotifyEnabled().then(enabled => turnNotifications.poll(() => agentPanelBridge.request('conversationList'), { enabled, showing: panelShowing }))
@@ -293,6 +310,7 @@ function pollTurnNotifications() {
   }
 }
 chrome.runtime.onConnect.addListener(panelPort => {
+  if (!ENABLE_AGENT_PANEL) return;
   if (panelPort.name !== 'ab-panel-presence' || !isAgentPanelSender(panelPort.sender, chrome.runtime)) return;
   panelPresence.set(panelPort, {});
   panelPort.onDisconnect.addListener(() => panelPresence.delete(panelPort));
@@ -368,6 +386,7 @@ chrome.notifications.onClicked.addListener(id => {
       .catch(() => {});
     return;
   }
+  if (!ENABLE_AGENT_PANEL) return;
   openFromNotification(id, { windowId: lastFocusedWindowId, chrome, panels: panelPresence, pending: selection => { pendingPanelSelect = selection; }, tabs: agentPanelEntry.ready ? notificationPanels : null });
 });
 try {
@@ -3673,6 +3692,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       error => sendResponse({ success: false, error: String(error.message || error), reason: error.reason || null }),
     );
     return true;
+  }
+  if (!ENABLE_AGENT_PANEL && msg?.type === 'ab-agent-request') {
+    sendResponse({ success: false, error: 'Agent panel is disabled' });
+    return false;
   }
   if (msg?.type === 'ab-agent-request') {
     if (!isAgentPanelSender(_sender, chrome.runtime)) {

@@ -31,8 +31,8 @@ test('unsupported or unconfirmed entry preserves the connection popup', async ()
 
 test('packaged entry requires no webpage injection or new host permissions', () => {
   const manifest = JSON.parse(readFileSync(new URL('./manifest.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.side_panel.default_path, 'sidepanel.html');
-  assert.ok(manifest.permissions.includes('sidePanel'));
+  assert.equal(manifest.side_panel, undefined);
+  assert.equal(manifest.permissions.includes('sidePanel'), false);
   assert.equal(manifest.action.default_popup, 'popup.html');
   assert.equal(manifest.content_scripts, undefined);
   assert.equal(manifest.host_permissions, undefined);

@@ -17,7 +17,6 @@
     "tabGroups",
     "nativeMessaging",
     "storage",
-    "sidePanel",
     "alarms",
     "idle",
     "webNavigation",
@@ -40,49 +39,11 @@
     "default_title": "__MSG_ext_action_title__",
     "default_popup": "popup.html"
   },
-  "side_panel": {
-    "default_path": "sidepanel.html"
-  },
   "storage": {
     "managed_schema": "managed-schema.json"
   },
   "options_ui": {
     "page": "options.html",
     "open_in_tab": true
-  },
-  "commands": {
-    "inspect-element": {
-      "suggested_key": {
-        "default": "Alt+Shift+C",
-        "mac": "Alt+Shift+C"
-      },
-      "description": "__MSG_ext_command_inspect_element__"
-    },
-    "toggle-side-panel": {
-      "suggested_key": {
-        "default": "Alt+Shift+K",
-        "mac": "Alt+Shift+K"
-      },
-      "description": "__MSG_ext_command_toggle_panel__"
-    }
-  },
-  "web_accessible_resources": [
-    {
-      "resources": [
-        "inspect-frame.html",
-        "inspect-frame.js",
-        "inspect-frame.css",
-        "theme.css",
-        "inspect-frame-logic.js",
-        "inspect-format.js",
-        "i18n.js",
-        "inspect-replies.js",
-        "markdown.js"
-      ],
-      "matches": [
-        "<all_urls>"
-      ],
-      "use_dynamic_url": true
-    }
-  ]
+  }
 }

@@ -55,7 +55,10 @@ test('every key referenced in code, HTML or the manifest exists in en', () => {
 
 test('every en key is referenced somewhere', () => {
   const keys = referencedKeys();
-  assert.deepEqual(Object.keys(en).filter(key => !keys.has(key)), []);
+  // Kept in locale catalogs for low-conflict upstream merges even while
+  // bridge-only fork manifest omits keyboard commands.
+  const disabledManifestKeys = new Set(['ext_command_inspect_element', 'ext_command_toggle_panel']);
+  assert.deepEqual(Object.keys(en).filter(key => !keys.has(key) && !disabledManifestKeys.has(key)), []);
 });
 
 test('the manifest is localized with English as the default', () => {
@@ -63,7 +66,9 @@ test('the manifest is localized with English as the default', () => {
   assert.equal(manifest.default_locale, 'en');
   assert.match(manifest.description, /^__MSG_\w+__$/);
   assert.match(manifest.action.default_title, /^__MSG_\w+__$/);
-  assert.match(manifest.commands['inspect-element'].description, /^__MSG_\w+__$/);
+  if (manifest.commands?.['inspect-element']) {
+    assert.match(manifest.commands['inspect-element'].description, /^__MSG_\w+__$/);
+  }
   assert.ok(zh.ext_description.message.length <= 132, 'Web Store description limit');
 });
 
