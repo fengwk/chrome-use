@@ -158,6 +158,11 @@ jobs:
           echo "CHROME_USE_MARKER_DEPENDENCIES=$RUNNER_TEMP/windows-build-metadata.json" >> "$GITHUB_ENV"
           python3 -c 'import secrets; print("CHROME_USE_BUILD_GENERATION=" + secrets.token_hex(16))' >> "$GITHUB_ENV"
 
+      - name: Check fork download behavior
+        if: env.IS_RELEASE == 'true' && matrix.target == 'x86_64-unknown-linux-gnu' && vars.RELEASE_RUNNER != 'build'
+        working-directory: cli
+        run: cargo test --locked --profile ci --bin chrome-use -- cdp_download_tests test_wait_download test_download_and_download_url_timeout_flag download_failures_have_their_own_codes
+
       - name: Build (zigbuild)
         if: matrix.use_zigbuild
         run: cargo zigbuild --release --manifest-path cli/Cargo.toml --target ${{ matrix.target }}
@@ -422,17 +427,23 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Package the unpacked bridge extension with its stable ID
+        run: |
+          git archive --format=zip -o dist/ab-connect-extension.zip HEAD:extensions/ab-connect -- . ':!*.test.js' ':!test-*.js'
+          cd dist
+          shasum -a 256 ab-connect-extension.zip > ab-connect-extension.zip.sha256
+
       - name: Verify archives and build combined checksum manifest
         working-directory: dist
         run: |
           set -euo pipefail
-          for asset in *.tar.gz *.dmg; do
+          for asset in *.tar.gz *.dmg ab-connect-extension.zip; do
             test -s "$asset"
             test -s "$asset.sha256"
             read -r expected rest < "$asset.sha256"
             printf '%s  %s\n' "$expected" "$asset"
           done > SHA256SUMS
-          test "$(wc -l < SHA256SUMS)" -eq 9
+          test "$(wc -l < SHA256SUMS)" -eq 10
           shasum -a 256 -c SHA256SUMS
 
       - name: Setup Node.js
@@ -449,7 +460,10 @@ jobs:
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
         with:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          prerelease: true
           files: |
+            dist/ab-connect-extension.zip
+            dist/ab-connect-extension.zip.sha256
             dist/*.tar.gz
             dist/*.tar.gz.sha256
             dist/*.dmg
