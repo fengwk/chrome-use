@@ -4404,7 +4404,8 @@ Modes:
                        match "saved"), so match what the page actually renders.
                        A timeout here means the condition was not observed; on
                        its own it says nothing about the connection
-  --download [path]    Wait for a download to complete (optionally save to path)
+  --download [path]    Wait for a new download on the active page to complete.
+                       Start waiting before triggering it (optionally save to path).
 
 Options:
   --timeout <ms>       Deadline for condition waits (default 25000; <ms> is a fixed sleep)

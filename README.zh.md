@@ -735,7 +735,7 @@ Cursor 的 Smart Effort 可填写涉及安全代码变更的审查规则。填�
 - [在字段内部编辑，以及带格式粘贴](https://chrome-use.leeguoo.com/interacting.html)：`select-text`、`paste --format html`
 - [点击之外的动作](https://chrome-use.leeguoo.com/interacting.html)：`actions`、`do expand|showMenu|increment`
 - [查找元素与稳定 ref](https://chrome-use.leeguoo.com/finding.html)：`find`、XPath、shadow DOM ref
-- [下载](https://chrome-use.leeguoo.com/interacting.html)：`download`、`download-url`、`downloads`
+- [下载](https://chrome-use.leeguoo.com/interacting.html)：`download`、`download-url`、`downloads`。要等待当前页面发起的新下载，请在触发下载前运行 `wait --download [path]`；它无法确认已经开始的下载。
 - [本地 HTTP API](https://chrome-use.leeguoo.com/http-api.html)：每个会话 stream 端口上的版本化 `/api/v1` 接口
 - [网络拦截](https://chrome-use.leeguoo.com/network.html)：`network route` 伪造、改写或拦截
 - [类人输入（humanize）](https://chrome-use.leeguoo.com/stealth.html)：`--humanize off|fast|human`，自适应反爬升档

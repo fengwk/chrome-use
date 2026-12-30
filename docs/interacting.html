@@ -539,6 +539,10 @@
         <code>download-url</code> 省略目标路径时保留 Chrome 的默认下载位置。
         <code>downloads --clear</code> 只清除历史，不会删除文件。
       </p>
+      <p>
+        要等待当前页面发起的新下载，请在触发下载前运行 <code>chrome-use wait --download [path]</code>。
+        即使不指定目标路径，也必须看到下载开始；它无法确认已经开始的下载。
+      </p>
 
       <hr class="du-divider" />
 

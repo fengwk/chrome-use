@@ -18128,7 +18128,7 @@ async fn handle_download(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         timeout_ms,
         Some(&download_dir),
         Some(&dest),
-        (!allowed_frames.is_empty()).then_some(&allowed_frames),
+        &allowed_frames,
     )
     .await
 }
@@ -18162,143 +18162,104 @@ async fn active_page_frame_ids(mgr: &BrowserManager, session_id: &str) -> HashSe
     ids
 }
 
+/// Observe a new download from the active page. Progress alone cannot identify
+/// a download for this command: it may come from a transfer already in flight.
 async fn await_cdp_download(
     mut rx: tokio::sync::broadcast::Receiver<CdpEvent>,
     session_id: &str,
     timeout_ms: u64,
     download_dir: Option<&std::path::Path>,
     dest: Option<&std::path::Path>,
-    allowed_frames: Option<&HashSet<String>>,
+    allowed_frames: &HashSet<String>,
 ) -> Result<Value, String> {
+    use tokio::sync::broadcast::error::RecvError;
+
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
-    let mut downloaded_guid: Option<String> = None;
-    let mut suggested_filename: Option<String> = None;
-    let mut ignored_guids: HashSet<String> = HashSet::new();
+    let mut download: Option<(String, Option<String>)> = None;
 
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(format!(
-                "Timeout waiting for download to complete after {}ms",
-                timeout_ms
-            ));
-        }
-
-        match tokio::time::timeout(remaining, rx.recv()).await {
-            Ok(Ok(event)) => {
-                // Browser-domain download events may arrive without a sessionId
-                // or with a different sessionId than the page session, so we
-                // correlate them via `frameId` when known. Page-domain events
-                // are matched by session to avoid cross-tab confusion.
-                let is_page_session = event.session_id.as_deref() == Some(session_id);
-                let is_download_event = |method: &str, browser_method: &str, page_method: &str| {
-                    method == browser_method || (method == page_method && is_page_session)
-                };
-
-                // Capture the initiating page's download GUID and suggested
-                // filename from downloadWillBegin. Ignore unrelated tabs'
-                // downloads and record their GUIDs so their progress events
-                // cannot complete or cancel this wait.
-                if is_download_event(
-                    &event.method,
-                    "Browser.downloadWillBegin",
-                    "Page.downloadWillBegin",
-                ) {
-                    let event_guid = event
-                        .params
-                        .get("guid")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty());
-                    if event.method == "Browser.downloadWillBegin" {
-                        if let Some(frames) = allowed_frames.filter(|f| !f.is_empty()) {
-                            let event_frame = event
-                                .params
-                                .get("frameId")
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.is_empty());
-                            if let Some(fid) = event_frame {
-                                if !frames.contains(fid) {
-                                    if let Some(guid) = event_guid {
-                                        ignored_guids.insert(guid.to_string());
-                                    }
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                    if downloaded_guid.is_none() {
-                        if let Some(guid) = event_guid {
-                            downloaded_guid = Some(guid.to_string());
-                        }
-                        if let Some(name) = event
-                            .params
-                            .get("suggestedFilename")
-                            .and_then(|v| v.as_str())
-                        {
-                            if !name.is_empty() {
-                                suggested_filename = Some(name.to_string());
-                            }
-                        }
-                    }
-                }
-                // Check for download completion or cancellation, scoped to the
-                // tracked GUID whenever one has been recorded.
-                if is_download_event(
-                    &event.method,
-                    "Browser.downloadProgress",
-                    "Page.downloadProgress",
-                ) {
-                    let event_guid = event
-                        .params
-                        .get("guid")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty());
-                    if let Some(guid) = event_guid {
-                        if ignored_guids.contains(guid) {
-                            continue;
-                        }
-                    }
-                    if let Some(ref tracked) = downloaded_guid {
-                        if event_guid != Some(tracked.as_str()) {
-                            continue;
-                        }
-                    }
-                    match event.params.get("state").and_then(|v| v.as_str()) {
-                        Some("completed") => {
-                            if downloaded_guid.is_none() {
-                                if let Some(guid) = event_guid {
-                                    downloaded_guid = Some(guid.to_string());
-                                }
-                            }
-                            break;
-                        }
-                        Some("canceled") => {
-                            return Err("Download was canceled".to_string());
-                        }
-                        _ => {}
-                    }
-                }
+    let (guid, suggested_filename) = loop {
+        let pending = if download.is_none() {
+            "download start in the active page"
+        } else {
+            "download completion"
+        };
+        let timeout_error = || {
+            // Preserve the non-retryable download timeout classification: the
+            // click may have started a transfer which is still running.
+            let mut message =
+                format!("Timeout waiting for download to complete after {timeout_ms}ms");
+            if download.is_none() {
+                message.push_str(": could not confirm download start in the active page");
             }
-            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
-            Ok(Err(_)) => return Err("Event stream closed".to_string()),
-            Err(_) => {
+            message
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Err(timeout_error());
+        }
+        let event = match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Ok(event)) => event,
+            Ok(Err(RecvError::Lagged(n))) if download.is_none() => {
                 return Err(format!(
-                    "Timeout waiting for download to complete after {}ms",
-                    timeout_ms
-                ))
+                    "action_outcome_unknown: could not confirm {pending}: lost {n} CDP events"
+                ));
             }
+            // Once bound, only the same GUID can end the wait, even after lag.
+            Ok(Err(RecvError::Lagged(_))) => continue,
+            Ok(Err(RecvError::Closed)) => {
+                return Err(format!(
+                    "action_outcome_unknown: could not confirm {pending}: CDP event stream closed"
+                ));
+            }
+            Err(_) => return Err(timeout_error()),
+        };
+        let is_page_session = event.session_id.as_deref() == Some(session_id);
+        let event_guid = event.params.get("guid").and_then(Value::as_str);
+        match event.method.as_str() {
+            // Browser events can arrive without the active session ID. Only
+            // their initiating frame can identify the page; Page events use
+            // the CDP session instead.
+            "Browser.downloadWillBegin" | "Page.downloadWillBegin" if download.is_none() => {
+                let belongs_to_page = if event.method == "Browser.downloadWillBegin" {
+                    event
+                        .params
+                        .get("frameId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| allowed_frames.contains(id))
+                } else {
+                    is_page_session
+                };
+                if let Some(guid) = event_guid.filter(|guid| !guid.is_empty() && belongs_to_page) {
+                    let filename = event
+                        .params
+                        .get("suggestedFilename")
+                        .and_then(Value::as_str)
+                        .filter(|name| !name.is_empty());
+                    download = Some((guid.to_string(), filename.map(str::to_string)));
+                }
+            }
+            "Browser.downloadProgress" | "Page.downloadProgress"
+                if event.method == "Browser.downloadProgress" || is_page_session =>
+            {
+                let Some((guid, filename)) = download.as_ref() else {
+                    continue;
+                };
+                if event_guid != Some(guid.as_str()) {
+                    continue;
+                }
+                match event.params.get("state").and_then(Value::as_str) {
+                    Some("completed") => break (guid.clone(), filename.clone()),
+                    Some("canceled") => return Err("Download was canceled".to_string()),
+                    _ => {}
+                }
+            }
+            _ => {}
         }
-    }
+    };
 
     if let (Some(download_dir), Some(dest)) = (download_dir, dest) {
         // With "allowAndName" behavior, Chrome writes the file under `<download_dir>/<guid>`.
         // Always require that exact GUID file to materialize instead of falling back to a
         // pre-existing file at `dest`, which would silently return stale data on failure.
-        let Some(guid) = downloaded_guid else {
-            return Err(
-                "Download completed but could not determine the downloaded file name".to_string(),
-            );
-        };
         let guid_path = download_dir.join(&guid);
         // Chrome may still be flushing the file to disk after signalling
         // completion; wait briefly for it to appear.
@@ -18323,10 +18284,7 @@ async fn await_cdp_download(
         return Ok(out);
     }
 
-    let mut out = json!({ "completed": true });
-    if let Some(guid) = downloaded_guid {
-        out["guid"] = json!(guid);
-    }
+    let mut out = json!({ "completed": true, "guid": guid });
     if let Some(name) = suggested_filename {
         out["suggestedFilename"] = json!(name);
     }
@@ -23793,20 +23751,12 @@ async fn handle_waitfordownload(cmd: &Value, state: &DaemonState) -> Result<Valu
             timeout_ms,
             Some(&download_dir),
             Some(&dest),
-            (!allowed_frames.is_empty()).then_some(&allowed_frames),
+            &allowed_frames,
         )
         .await;
     }
 
-    await_cdp_download(
-        rx,
-        &session_id,
-        timeout_ms,
-        None,
-        None,
-        (!allowed_frames.is_empty()).then_some(&allowed_frames),
-    )
-    .await
+    await_cdp_download(rx, &session_id, timeout_ms, None, None, &allowed_frames).await
 }
 
 async fn handle_window_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -34815,6 +34765,7 @@ mod cdp_download_tests {
     use super::await_cdp_download;
     use crate::native::cdp::types::CdpEvent;
     use serde_json::json;
+    use std::collections::HashSet;
 
     fn ev(method: &str, params: serde_json::Value) -> CdpEvent {
         CdpEvent {
@@ -34823,6 +34774,178 @@ mod cdp_download_tests {
             session_id: None,
             received_at: std::time::Instant::now(),
         }
+    }
+
+    #[tokio::test]
+    async fn ignores_late_completion_before_current_begin_in_shared_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("target.bin");
+        let frames = HashSet::from(["frame-a".to_string()]);
+        let (tx, rx) = tokio::sync::broadcast::channel(8);
+        std::fs::write(dir.path().join("previous"), b"previous bytes").unwrap();
+        std::fs::write(dir.path().join("current"), b"current bytes").unwrap();
+        for (method, params) in [
+            (
+                "Browser.downloadProgress",
+                json!({"guid": "previous", "state": "completed"}),
+            ),
+            (
+                "Browser.downloadWillBegin",
+                json!({"guid": "current", "frameId": "frame-a", "suggestedFilename": "current.bin"}),
+            ),
+            (
+                "Browser.downloadProgress",
+                json!({"guid": "current", "state": "completed"}),
+            ),
+        ] {
+            tx.send(ev(method, params)).unwrap();
+        }
+        drop(tx);
+        let out = await_cdp_download(rx, "sid-a", 5_000, Some(dir.path()), Some(&dest), &frames)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(dest).unwrap(), b"current bytes");
+        assert_eq!(out["suggestedFilename"], "current.bin");
+        assert_eq!(
+            std::fs::read(dir.path().join("previous")).unwrap(),
+            b"previous bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn ignores_late_cancellation_before_current_begin_without_destination() {
+        let (tx, rx) = tokio::sync::broadcast::channel(8);
+        tx.send(ev(
+            "Browser.downloadProgress",
+            json!({"guid": "previous", "state": "canceled"}),
+        ))
+        .unwrap();
+        for (method, params, session) in [
+            ("Page.downloadWillBegin", json!({"guid": "other"}), "sid-b"),
+            (
+                "Page.downloadWillBegin",
+                json!({"guid": "current"}),
+                "sid-a",
+            ),
+            (
+                "Page.downloadProgress",
+                json!({"guid": "current", "state": "canceled"}),
+                "sid-b",
+            ),
+            (
+                "Page.downloadProgress",
+                json!({"guid": "current", "state": "completed"}),
+                "sid-a",
+            ),
+        ] {
+            let mut event = ev(method, params);
+            event.session_id = Some(session.to_string());
+            tx.send(event).unwrap();
+        }
+        drop(tx);
+        let out = await_cdp_download(rx, "sid-a", 5_000, None, None, &HashSet::new())
+            .await
+            .unwrap();
+        assert_eq!(out, json!({"completed": true, "guid": "current"}));
+    }
+
+    #[tokio::test]
+    async fn cannot_confirm_completion_without_valid_begin() {
+        let known_frames = HashSet::from(["frame-a".to_string()]);
+        let unknown_frames = HashSet::new();
+        for (begin, frames) in [
+            (None, &known_frames),
+            (
+                Some(json!({"guid": "", "frameId": "frame-a"})),
+                &known_frames,
+            ),
+            (Some(json!({"guid": "current"})), &known_frames),
+            (
+                Some(json!({"guid": "current", "frameId": "frame-a"})),
+                &unknown_frames,
+            ),
+        ] {
+            let (tx, rx) = tokio::sync::broadcast::channel(4);
+            if let Some(params) = begin {
+                tx.send(ev("Browser.downloadWillBegin", params)).unwrap();
+            }
+            tx.send(ev(
+                "Browser.downloadProgress",
+                json!({"guid": "current", "state": "completed"}),
+            ))
+            .unwrap();
+            let err = await_cdp_download(rx, "sid-a", 25, None, None, frames)
+                .await
+                .unwrap_err();
+            drop(tx);
+            assert!(err.contains("could not confirm download start"), "{err}");
+            let metadata = crate::error_envelope::classify_error(&err);
+            assert_eq!(metadata.code, "download_timeout");
+            assert!(!metadata.retryable);
+        }
+    }
+
+    #[tokio::test]
+    async fn reports_cancellation_of_bound_download() {
+        let frames = HashSet::from(["frame-a".to_string()]);
+        let (tx, rx) = tokio::sync::broadcast::channel(2);
+        tx.send(ev(
+            "Browser.downloadWillBegin",
+            json!({"guid": "current", "frameId": "frame-a"}),
+        ))
+        .unwrap();
+        tx.send(ev(
+            "Browser.downloadProgress",
+            json!({"guid": "current", "state": "canceled"}),
+        ))
+        .unwrap();
+        drop(tx);
+        let err = await_cdp_download(rx, "sid-a", 5_000, None, None, &frames)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "Download was canceled");
+    }
+
+    #[tokio::test]
+    async fn cannot_bind_a_later_download_if_begin_may_have_been_dropped() {
+        let frames = HashSet::from(["frame-a".to_string()]);
+        let (tx, rx) = tokio::sync::broadcast::channel(2);
+        for guid in ["dropped", "later"] {
+            tx.send(ev(
+                "Browser.downloadWillBegin",
+                json!({"guid": guid, "frameId": "frame-a"}),
+            ))
+            .unwrap();
+        }
+        tx.send(ev(
+            "Browser.downloadProgress",
+            json!({"guid": "later", "state": "completed"}),
+        ))
+        .unwrap();
+        drop(tx);
+        let err = await_cdp_download(rx, "sid-a", 5_000, None, None, &frames)
+            .await
+            .unwrap_err();
+        assert!(err.contains("lost"), "{err}");
+        assert!(!crate::error_envelope::classify_error(&err).retryable);
+    }
+
+    #[tokio::test]
+    async fn closed_download_stream_does_not_suggest_repeating_the_click() {
+        let (tx, rx) = tokio::sync::broadcast::channel(2);
+        let frames = HashSet::from(["frame-a".to_string()]);
+        tx.send(ev(
+            "Browser.downloadWillBegin",
+            json!({"guid": "current", "frameId": "frame-a"}),
+        ))
+        .unwrap();
+        drop(tx);
+        let err = await_cdp_download(rx, "sid-a", 5_000, None, None, &frames)
+            .await
+            .unwrap_err();
+        let metadata = crate::error_envelope::classify_error(&err);
+        assert_eq!(metadata.code, "action_outcome_unknown");
+        assert!(!metadata.retryable);
     }
 
     #[tokio::test]
@@ -34835,19 +34958,28 @@ mod cdp_download_tests {
             let download_dir = dir.path().to_path_buf();
             let dest = dest.clone();
             async move {
-                await_cdp_download(rx, "sid-1", 5_000, Some(&download_dir), Some(&dest), None).await
+                let frames = HashSet::from(["frame-a".to_string()]);
+                await_cdp_download(
+                    rx,
+                    "sid-1",
+                    5_000,
+                    Some(&download_dir),
+                    Some(&dest),
+                    &frames,
+                )
+                .await
             }
         });
 
         tx.send(ev(
             "Browser.downloadWillBegin",
-            json!({ "guid": "guid-ours", "suggestedFilename": "ours.bin" }),
+            json!({ "guid": "guid-ours", "frameId": "frame-a", "suggestedFilename": "ours.bin" }),
         ))
         .unwrap();
         // Concurrent unrelated download begins, cancels, and completes — must be ignored.
         tx.send(ev(
             "Browser.downloadWillBegin",
-            json!({ "guid": "guid-other", "suggestedFilename": "other.bin" }),
+            json!({ "guid": "guid-other", "frameId": "frame-a", "suggestedFilename": "other.bin" }),
         ))
         .unwrap();
         tx.send(ev(
@@ -34887,13 +35019,22 @@ mod cdp_download_tests {
             let download_dir = dir.path().to_path_buf();
             let dest = dest.clone();
             async move {
-                await_cdp_download(rx, "sid-1", 5_000, Some(&download_dir), Some(&dest), None).await
+                let frames = HashSet::from(["frame-a".to_string()]);
+                await_cdp_download(
+                    rx,
+                    "sid-1",
+                    5_000,
+                    Some(&download_dir),
+                    Some(&dest),
+                    &frames,
+                )
+                .await
             }
         });
 
         tx.send(ev(
             "Browser.downloadWillBegin",
-            json!({ "guid": "guid-missing", "suggestedFilename": "report.bin" }),
+            json!({ "guid": "guid-missing", "frameId": "frame-a", "suggestedFilename": "report.bin" }),
         ))
         .unwrap();
         tx.send(ev(
@@ -34915,7 +35056,7 @@ mod cdp_download_tests {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("target-a.bin");
         let (tx, rx) = tokio::sync::broadcast::channel(16);
-        let frames = std::collections::HashSet::from(["frame-a".to_string()]);
+        let frames = HashSet::from(["frame-a".to_string()]);
 
         let wait = tokio::spawn({
             let download_dir = dir.path().to_path_buf();
@@ -34927,7 +35068,7 @@ mod cdp_download_tests {
                     5_000,
                     Some(&download_dir),
                     Some(&dest),
-                    Some(&frames),
+                    &frames,
                 )
                 .await
             }

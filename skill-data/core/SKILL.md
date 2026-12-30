@@ -123,6 +123,7 @@ waits for that choice, and your own `confirm` never approves it.
 | Human clicks, headers, scroll, widgets, uploads, dates | `core/interacting` |
 | Reads, frames, shadow roots, screenshot crops | `core/reading` |
 | Waiting, scroll animations, observation limits | `core/waiting` |
+| Downloads, waiting for a new download | `core/commands` |
 | Ref identity, snapshot detail | `core/snapshot-refs` |
 | Diagnose an offline Chrome profile (`status`, `browsers`), launch, stealth | `core/connection` |
 | Repeats, output and verification | `core/behaviour` |

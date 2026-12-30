@@ -365,10 +365,14 @@ chrome-use storage local clear         # Clear all
 ```bash
 chrome-use download <selector|@ref> <path> [--timeout <ms>] # Download from an element (default timeout: 30000ms)
 chrome-use download-url <url> [path] [--timeout <ms>]       # Start a URL download (ab-connect 0.5.13+)
-chrome-use wait --download [path] [--timeout <ms>]          # Wait for an in-flight download and save to path
+chrome-use wait --download [path] [--timeout <ms>]          # Wait for a new download, optionally saving it to path
 chrome-use downloads [--limit N] [--json]                   # List recent downloads; --json is machine-readable
 chrome-use downloads --clear                                # Clear download history, not files
 ```
+
+Start `wait --download` before triggering the download on the active page. It
+requires seeing the start, even without a destination. A transfer already in
+progress does not satisfy the wait.
 
 ## Local HTTP API
 

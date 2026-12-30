@@ -577,6 +577,11 @@
         normal download location. <code>downloads --clear</code> removes history
         entries only and never deletes files.
       </p>
+      <p>
+        Run <code>chrome-use wait --download [path]</code> before triggering a new
+        download on the active page. It must observe the start, even without a
+        destination, and cannot confirm an already-started transfer.
+      </p>
 
       <hr class="du-divider" />
 
